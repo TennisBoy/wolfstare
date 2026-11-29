@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ActiveSessionDto } from "../api/types";
 import { api, ApiError } from "../api/client";
 import { formatDuration } from "../format";
+import { TypedInputGuard } from "./typedInputGuard";
 
 interface Props {
   session: ActiveSessionDto;
@@ -10,7 +11,8 @@ interface Props {
 }
 
 /// Stops an active session. A random-text lock shows the string as an image (never as text a
-/// script could read) and makes you retype it exactly; paste is disabled. A timed lock can't be
+/// script could read) and makes you retype it exactly; paste, dictation and other input that
+/// isn't typed key by key is refused. A timed lock can't be
 /// stopped at all, and the server enforces every decision regardless of what this dialog sends.
 export function UnlockDialog({ session, onClose, onStopped }: Props) {
   const [entry, setEntry] = useState("");
@@ -22,6 +24,9 @@ export function UnlockDialog({ session, onClose, onStopped }: Props) {
   const [mismatch, setMismatch] = useState<number | null>(null);
   const [cooldown, setCooldown] = useState(0);
   const retypeRef = useRef<HTMLTextAreaElement>(null);
+  // Accepts only characters typed key by key, so the challenge can't be dictated (Win+H).
+  const guard = useRef(new TypedInputGuard());
+  const [inputRefused, setInputRefused] = useState(false);
 
   // Count down the server's cooldown so Stop re-enables when it will be accepted.
   useEffect(() => {
@@ -157,7 +162,7 @@ export function UnlockDialog({ session, onClose, onStopped }: Props) {
 
         {isRandomText && (
           <>
-            <label>Retype this exactly ({expectedLength} characters) — no pasting</label>
+            <label>Retype this exactly ({expectedLength} characters) — type it, no pasting or dictation</label>
             <div className="meta">Leaving this page replaces the text with new words.</div>
             {wasReset && (
               <div className="error">You left the page, so the text was replaced and your entry cleared.</div>
@@ -173,7 +178,25 @@ export function UnlockDialog({ session, onClose, onStopped }: Props) {
               ref={retypeRef}
               autoFocus
               value={entry}
-              onChange={(e) => { setEntry(e.target.value); setMismatch(null); }}
+              onKeyDown={(e) => guard.current.keyDown({
+                key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey,
+                isComposing: e.nativeEvent.isComposing,
+              })}
+              onChange={(e) => {
+                // A refused input is dropped by not updating state: React then puts the
+                // controlled value back. This also covers compositions, whose beforeinput
+                // can't be cancelled.
+                const native = e.nativeEvent as InputEvent;
+                const accepted = guard.current.accept({
+                  inputType: native.inputType ?? "",
+                  data: native.data ?? null,
+                  isComposing: native.isComposing ?? false,
+                });
+                setInputRefused(!accepted);
+                if (!accepted) return;
+                setEntry(e.target.value);
+                setMismatch(null);
+              }}
               onPaste={block}
               onDrop={block}
               onContextMenu={block}
@@ -184,6 +207,9 @@ export function UnlockDialog({ session, onClose, onStopped }: Props) {
               spellCheck={false}
               style={{ width: "100%", fontFamily: "monospace", wordBreak: "break-all", resize: "none" }}
             />
+            {inputRefused && (
+              <div className="error">Only typed keys are accepted — dictation, pasting and autofill are turned off.</div>
+            )}
             <div className="meta">{entry.length} / {expectedLength} characters</div>
             {mismatch !== null && <MismatchHint entry={entry} index={mismatch} expectedLength={expectedLength} />}
           </>

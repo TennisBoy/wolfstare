@@ -215,6 +215,15 @@ It is allowed under a lock because it preserves the length **exactly** — `Gene
 upsert otherwise never touches the lock; it updates `lock_text` only when both old and new kinds
 are random-text, so a save still cannot change a lock's kind and the MAC matches the stored text.
 
+The retype box accepts only text typed key by key (`web/src/components/typedInputGuard.ts`): an
+insert is kept only if it is a single-character `insertText` matching the immediately preceding
+`keydown`; deletions are always allowed. Everything else — Win+H voice typing and other
+dictation, IME compositions, paste/drop, autofill, undo/redo — is refused by leaving the
+controlled value unchanged (a composition's `beforeinput` can't be cancelled, so the check lives
+in `onChange`). Like the PNG, this is friction, not security: the server can't see keystrokes,
+and synthesized OS keystrokes or a direct API POST still get through. It fails closed — an input
+type not explicitly allowed is refused. Web tests: `cd web && npm test`.
+
 ### `SessionManager` is the only mutator
 
 Nothing else changes session state, and nothing else decides whether a session may stop — it
