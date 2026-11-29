@@ -35,7 +35,10 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     private readonly EnforcementHealth? _health;
     private readonly ProcessWatcher? _watcher;
 
+    // One sinkhole per loopback family. Takeover points IPv4 DNS at 127.0.0.1 and IPv6 DNS at
+    // ::1, and each needs a resolver behind it.
     private DnsSinkhole? _sinkhole;
+    private DnsSinkhole? _sinkholeV6;
     private BlockProxy? _proxy;
     private bool _websiteEngaged;
     private bool _stopDenied;
@@ -77,6 +80,12 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
 
     /// <summary>The sinkhole's bound endpoint once started; null before <see cref="StartServersAsync"/>.</summary>
     public IPEndPoint? DnsEndpoint => _sinkhole?.LocalEndpoint;
+
+    /// <summary>Every endpoint a sinkhole is serving on, IPv4 and IPv6.</summary>
+    public IReadOnlyList<IPEndPoint> DnsEndpoints
+        => new[] { _sinkhole, _sinkholeV6 }.OfType<DnsSinkhole>().Select(s => s.LocalEndpoint).ToList();
+
+    private DnsListeners Listeners => new(Ipv4: _sinkhole is not null, Ipv6: _sinkholeV6 is not null);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -148,7 +157,7 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
 
         if (shouldEngageWebsite && !_websiteEngaged)
         {
-            await _system.ApplyAsync(rules, ct);
+            await _system.ApplyAsync(rules, Listeners, ct);
             _websiteEngaged = true;
         }
         else if (!shouldEngageWebsite && _websiteEngaged)
@@ -204,6 +213,23 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
             _sinkhole = null;
         }
 
+        // IPv6 is secondary: IPv4 alone still serves, so a failure here degrades rather than
+        // stopping enforcement — and the takeover then leaves IPv6 DNS alone.
+        _sinkholeV6 = new DnsSinkhole(_cache, upstreams, _logger);
+        try
+        {
+            await _sinkholeV6.StartAsync(new IPEndPoint(IPAddress.IPv6Loopback, options.DnsPort), ct);
+        }
+        catch (Exception ex) when (ex is SocketException or InvalidOperationException)
+        {
+            _logger.LogError(ex, "Could not bind the DNS sinkhole on [::1]:{Port}.", options.DnsPort);
+            health?.Degrade(
+                $"The DNS resolver could not start on [::1]:{options.DnsPort}, so IPv6 DNS is left unchanged. "
+                + "Website blocking is limited until this is resolved.");
+            await _sinkholeV6.DisposeAsync();
+            _sinkholeV6 = null;
+        }
+
         _proxy = new BlockProxy(_cache, _logger, new NullCertificateProvider());
         try
         {
@@ -223,8 +249,10 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         _watcher?.Dispose();
         if (_proxy is not null) await _proxy.DisposeAsync();
         if (_sinkhole is not null) await _sinkhole.DisposeAsync();
+        if (_sinkholeV6 is not null) await _sinkholeV6.DisposeAsync();
         _proxy = null;
         _sinkhole = null;
+        _sinkholeV6 = null;
     }
 
     private static IReadOnlyList<IPEndPoint> ParseUpstreams(IReadOnlyList<string> upstreams)

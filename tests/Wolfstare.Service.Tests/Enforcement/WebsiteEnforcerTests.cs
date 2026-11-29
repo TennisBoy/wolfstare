@@ -191,6 +191,86 @@ public sealed class WebsiteEnforcerTests
         }
     }
 
+    private static EnforcementOptions EphemeralPorts(int dnsPort = 0) => new()
+    {
+        ModifySystem = false,
+        DnsPort = dnsPort,
+        ProxyPort = 0,
+        TransparentHttpPort = 0,
+        TransparentTlsPort = 0,
+        Upstreams = ["1.1.1.1"],
+    };
+
+    [Fact]
+    public async Task TheSinkholeAnswersOnTheIpv6LoopbackToo()
+    {
+        // Takeover points IPv6 DNS at ::1. A sinkhole that listened only on 127.0.0.1 left
+        // Windows asking an address nobody answered, and the whole internet went dark.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = NewEnforcer(manager);
+
+        await enforcer.StartServersAsync(EphemeralPorts(), CancellationToken.None);
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        try
+        {
+            var v6 = Assert.Single(enforcer.DnsEndpoints, e => e.AddressFamily == AddressFamily.InterNetworkV6);
+            Assert.Equal(IPAddress.IPv6Loopback, v6.Address);
+
+            var response = await AskDns(v6, DnsQuery("reddit.com"));
+            Assert.Equal(IPAddress.Loopback, new IPAddress(response[^4..]));
+        }
+        finally
+        {
+            await enforcer.StopServersAsync();
+        }
+    }
+
+    [Fact]
+    public async Task TakeoverIsToldBothLoopbacksAreListening()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = NewEnforcer(manager);
+
+        await enforcer.StartServersAsync(EphemeralPorts(), CancellationToken.None);
+        try
+        {
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+            Assert.Equal(new DnsListeners(Ipv4: true, Ipv6: true), _system.LastListeners);
+        }
+        finally
+        {
+            await enforcer.StopServersAsync();
+        }
+    }
+
+    [Fact]
+    public async Task AnIpv6PortThatCannotBeBoundIsNotPointedAt()
+    {
+        // If ::1 can't be bound, pointing IPv6 DNS at it would recreate the outage. IPv4 still
+        // serves, so the takeover goes ahead for IPv4 alone.
+        using var squatter = new UdpClient(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+        var takenPort = ((IPEndPoint)squatter.Client.LocalEndPoint!).Port;
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = NewEnforcer(manager);
+        var health = new EnforcementHealth();
+
+        await enforcer.StartServersAsync(EphemeralPorts(takenPort), CancellationToken.None, health);
+        try
+        {
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+            Assert.Equal(new DnsListeners(Ipv4: true, Ipv6: false), _system.LastListeners);
+            Assert.Equal(EnforcementStatus.Degraded, health.Status);
+        }
+        finally
+        {
+            await enforcer.StopServersAsync();
+        }
+    }
+
     /// <summary>A minimal type-A DNS query, enough to exercise the sinkhole end to end.</summary>
     private static byte[] DnsQuery(string name)
     {
@@ -208,7 +288,8 @@ public sealed class WebsiteEnforcerTests
 
     private static async Task<byte[]> AskDns(IPEndPoint endpoint, byte[] query)
     {
-        using var client = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new UdpClient(new IPEndPoint(
+            endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, 0));
         await client.SendAsync(query, endpoint);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
@@ -266,8 +347,11 @@ public sealed class WebsiteEnforcerTests
 
         public int ApplyCount { get; private set; }
 
-        public Task ApplyAsync(RuleSet rules, CancellationToken ct)
+        public DnsListeners? LastListeners { get; private set; }
+
+        public Task ApplyAsync(RuleSet rules, DnsListeners listeners, CancellationToken ct)
         {
+            LastListeners = listeners;
             IsApplied = true;
             Restored = false;
             ApplyCount++;

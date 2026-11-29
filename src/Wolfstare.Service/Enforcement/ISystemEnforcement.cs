@@ -12,9 +12,22 @@ namespace Wolfstare.Service.Enforcement;
 /// </summary>
 public interface ISystemEnforcement
 {
-    Task ApplyAsync(RuleSet rules, CancellationToken ct);
+    /// <summary>
+    /// Takes over the machine for website enforcement. <paramref name="listeners"/> says which
+    /// loopback addresses the sinkhole is actually serving on: DNS is only ever pointed at one
+    /// of those, because pointing it at an address nobody answers cuts off the internet.
+    /// </summary>
+    Task ApplyAsync(RuleSet rules, DnsListeners listeners, CancellationToken ct);
 
     Task RestoreAsync(CancellationToken ct);
+}
+
+/// <summary>Which loopback addresses the DNS sinkhole is serving on.</summary>
+public sealed record DnsListeners(bool Ipv4, bool Ipv6)
+{
+    public static readonly DnsListeners None = new(false, false);
+
+    public bool Any => Ipv4 || Ipv6;
 }
 
 /// <summary>
@@ -23,7 +36,7 @@ public interface ISystemEnforcement
 /// </summary>
 public sealed class NullSystemEnforcement : ISystemEnforcement
 {
-    public Task ApplyAsync(RuleSet rules, CancellationToken ct) => Task.CompletedTask;
+    public Task ApplyAsync(RuleSet rules, DnsListeners listeners, CancellationToken ct) => Task.CompletedTask;
 
     public Task RestoreAsync(CancellationToken ct) => Task.CompletedTask;
 }
@@ -45,7 +58,7 @@ public sealed class WindowsSystemEnforcement : ISystemEnforcement
 {
     private readonly ISystemMutator _mutator;
     private readonly ILogger<WindowsSystemEnforcement> _logger;
-    private readonly Func<IReadOnlyList<(ISystemSetting Setting, string? Desired)>> _catalog;
+    private readonly Func<DnsListeners, IReadOnlyList<(ISystemSetting Setting, string? Desired)>> _catalog;
 
     public WindowsSystemEnforcement(
         ISystemMutator mutator,
@@ -57,12 +70,13 @@ public sealed class WindowsSystemEnforcement : ISystemEnforcement
     {
         _mutator = mutator;
         _logger = logger;
-        _catalog = () => BuildCatalog(runner, proxyServer, serviceExecutablePath, userSid);
+        _catalog = listeners => BuildCatalog(
+            runner, ActiveInterfaceNames().ToList(), listeners, proxyServer, serviceExecutablePath, userSid);
     }
 
-    public async Task ApplyAsync(RuleSet rules, CancellationToken ct)
+    public async Task ApplyAsync(RuleSet rules, DnsListeners listeners, CancellationToken ct)
     {
-        foreach (var (setting, desired) in _catalog())
+        foreach (var (setting, desired) in _catalog(listeners))
             await _mutator.ApplyAsync(setting, desired, ct);
     }
 
@@ -78,15 +92,30 @@ public sealed class WindowsSystemEnforcement : ISystemEnforcement
                 report.Failed.Count, report.Unresolved.Count);
     }
 
-    private static IReadOnlyList<(ISystemSetting, string?)> BuildCatalog(
-        IProcessRunner runner, string proxyServer, string serviceExecutablePath, string userSid)
+    /// <summary>
+    /// The settings a takeover writes, and the value each is set to. Pure, so what a takeover
+    /// does to the machine is unit-tested even though the settings themselves are not.
+    /// </summary>
+    public static IReadOnlyList<(ISystemSetting Setting, string? Desired)> BuildCatalog(
+        IProcessRunner runner,
+        IReadOnlyList<string> interfaceNames,
+        DnsListeners listeners,
+        string proxyServer,
+        string serviceExecutablePath,
+        string userSid)
     {
         var catalog = new List<(ISystemSetting, string?)>();
 
-        foreach (var name in ActiveInterfaceNames())
+        // With no resolver of our own running, every other part of the takeover only breaks
+        // things: the firewall would stop DNS reaching anything, and nothing would answer.
+        if (!listeners.Any) return catalog;
+
+        // Each family is pointed at its loopback only when the sinkhole is listening there.
+        // An unbound family is left as it was rather than aimed at an address nobody answers.
+        foreach (var name in interfaceNames)
         {
-            catalog.Add((new InterfaceDnsSetting(runner, name, "ipv4"), "127.0.0.1"));
-            catalog.Add((new InterfaceDnsSetting(runner, name, "ipv6"), "::1"));
+            if (listeners.Ipv4) catalog.Add((new InterfaceDnsSetting(runner, name, "ipv4"), "127.0.0.1"));
+            if (listeners.Ipv6) catalog.Add((new InterfaceDnsSetting(runner, name, "ipv6"), "::1"));
         }
 
         var proxy = new SystemProxySetting(userSid, proxyServer);
