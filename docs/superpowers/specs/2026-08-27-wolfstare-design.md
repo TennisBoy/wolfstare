@@ -230,11 +230,15 @@ Three cooperating subsystems, with a degraded fallback.
 - UDP and TCP listener on `127.0.0.1:53` and `[::1]:53`.
 - On query: evaluate the active rule set. Blocked answers `A 127.0.0.1` / `AAAA ::1`
   (deliberately **not** `NXDOMAIN`, so the proxy can serve a block page). Permitted queries
-  are forwarded to captured upstream resolvers and the response relayed.
-- Upstream resolvers are captured from the active interfaces **before** takeover and stored.
-  If none can be determined, fall back to `1.1.1.1` and `8.8.8.8`.
-- Interface DNS is set to `127.0.0.1` via WMI (`Win32_NetworkAdapterConfiguration`), through
-  `ISystemMutator` so prior values are journalled and restorable.
+  are forwarded upstream and the response relayed.
+- Upstream is **DNS-over-HTTPS to `1.1.1.1` and `8.8.8.8`, addressed by IP** (revised
+  2026-11-28). Not the interfaces' captured resolvers over plain DNS: §7.2's firewall rules
+  block port 53 for every program, and Windows Firewall cannot exempt one program from a block
+  rule, so the service must resolve over a port they don't cover.
+- Interface DNS is set through `ISystemMutator` so prior values are journalled and
+  restorable — IPv4 to `127.0.0.1` and IPv6 to `::1`, **each only if the sinkhole is actually
+  listening on that address**. Pointing a family at a loopback nobody answers cuts off the
+  internet; that was the 2026-11-28 outage (`docs/learnings/2026-11-28-dns-takeover-outage.md`).
 - Wildcard subdomain matching is native here. This is the main reason DNS beats a hosts file.
 
 ### 7.2 DoH sealing
@@ -246,8 +250,12 @@ Three layers:
    `network.trr.mode = 5` via the enterprise policy mechanism.
 2. **Known DoH endpoint blocklist**: a maintained list of DoH hostnames sinkholed
    unconditionally while any session is active.
-3. **Windows Firewall outbound rules**: deny outbound UDP/TCP 53 and TCP 853 for every
-   process except the Wolfstare service.
+3. **Windows Firewall outbound rules**: deny outbound UDP/TCP 53 and TCP 853 to every
+   non-loopback address, for every process **including** the Wolfstare service, which
+   resolves over HTTPS instead (§7.1). The original wording — "every process except the
+   Wolfstare service" — cannot be expressed: netsh's `program=` restricts a rule *to* a
+   program, and a block rule always beats an allow rule. Loopback is excluded because that is
+   Windows' DNS client talking to the sinkhole.
 
 Layer 3 uses the **Windows Firewall COM API (`INetFwPolicy2`)**, not raw WFP. This is a
 deliberate simplification from the original sketch: port-based egress denial is expressible
@@ -273,6 +281,16 @@ per-flow granularity the firewall cannot express.
 CA generator and trust-store installer — not a rewrite. `PathRule` (§4.1) is already modelled.
 
 ### 7.4 Degraded fallback
+
+**A takeover must never strand the machine's networking.** Before taking over DNS the service
+checks that the sinkhole's upstream answers; immediately after, and every 30 seconds while
+engaged, it also resolves a random nonexistent name through Windows' own resolver (an
+NXDOMAIN proves the whole path answers). If the check fails beforehand, it doesn't take over
+and retries every 30 seconds. If it fails afterwards (twice running while engaged), it puts the
+machine's DNS back and retries with a backoff of 1 to 30 minutes (`TakeoverGuard`). Either way
+health is `Degraded`. This is a deliberate exception to failing closed — websites are unblocked
+while DNS is broken — because a "block" whose resolver can't answer is an outage, and the
+bypass it opens (make the upstream unreachable) is no easier than resetting DNS by hand.
 
 If `:53` cannot be bound (Internet Connection Sharing, Docker, another resolver), the service
 does not fail open. It logs, marks health `Degraded`, and applies the active domain rules via
