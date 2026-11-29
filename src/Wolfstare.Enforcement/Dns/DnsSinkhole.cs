@@ -164,6 +164,26 @@ public sealed class DnsSinkhole(
         return null;
     }
 
+    /// <summary>
+    /// Whether a permitted lookup would be answered right now: asks the upstreams for a stable
+    /// name, bypassing the block rules (under a <c>*</c> rule the probe name is blocked too, but
+    /// allowlisted names still depend on the upstream). Used to decide whether taking over the
+    /// machine's DNS is safe — a takeover whose upstream can't answer cuts off the internet.
+    /// </summary>
+    public async Task<bool> CanResolveAsync(CancellationToken ct)
+    {
+        var id = (ushort)Random.Shared.Next(ushort.MaxValue + 1);
+        return await ForwardAsync(ProbeQuery(id), id, ct) is not null;
+    }
+
+    /// <summary>A recursive type-A query for example.com, a name reserved never to go away.</summary>
+    private static byte[] ProbeQuery(ushort id)
+    {
+        byte[] header = [(byte)(id >> 8), (byte)id, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        byte[] question = [7, .. "example"u8, 3, .. "com"u8, 0, 0, 1, 0, 1];
+        return [.. header, .. question];
+    }
+
     private void RaiseBlocked(string name)
     {
         try

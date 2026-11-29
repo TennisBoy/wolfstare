@@ -79,7 +79,10 @@ builder.Services.AddSingleton<IServiceHardening>(sp =>
             sp.GetRequiredService<ILogger<WindowsServiceHardening>>())
         : new NullServiceHardening();
 });
-builder.Services.AddSingleton<WebsiteEnforcer>();
+// A factory rather than AddSingleton<WebsiteEnforcer>(): the enforcer also has a test
+// constructor, and ActivatorUtilities honours [ActivatorUtilitiesConstructor] where the
+// container alone would find the two ambiguous.
+builder.Services.AddSingleton(sp => ActivatorUtilities.CreateInstance<WebsiteEnforcer>(sp));
 builder.Services.AddSingleton<IEnforcementRefresh>(sp => sp.GetRequiredService<WebsiteEnforcer>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<WebsiteEnforcer>());
 

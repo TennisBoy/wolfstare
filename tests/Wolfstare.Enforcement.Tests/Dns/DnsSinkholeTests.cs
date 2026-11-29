@@ -148,6 +148,36 @@ public sealed class DnsSinkholeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TheUpstreamCheckSucceedsWhenAnUpstreamAnswers()
+    {
+        var sinkhole = await Start();
+
+        Assert.True(await sinkhole.CanResolveAsync(CancellationToken.None));
+        Assert.Equal(1, _upstream.QueriesReceived);
+    }
+
+    [Fact]
+    public async Task TheUpstreamCheckFailsWhenNoUpstreamAnswers()
+    {
+        _upstream.Silent = true;
+        var sinkhole = await Start();
+
+        Assert.False(await sinkhole.CanResolveAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task TheUpstreamCheckIgnoresTheBlockRules()
+    {
+        // Under "block everything except" (a * rule), the probe name is blocked too. The check
+        // is whether permitted names can be resolved, so it must still ask the upstream.
+        Block("*");
+        var sinkhole = await Start();
+
+        Assert.True(await sinkhole.CanResolveAsync(CancellationToken.None));
+        Assert.Equal(1, _upstream.QueriesReceived);
+    }
+
+    [Fact]
     public async Task ForwardsThroughANonUdpUpstream()
     {
         // In production the upstream is DNS-over-HTTPS; the sinkhole must not care which.

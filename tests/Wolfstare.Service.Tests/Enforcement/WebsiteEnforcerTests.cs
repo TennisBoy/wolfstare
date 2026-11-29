@@ -191,6 +191,113 @@ public sealed class WebsiteEnforcerTests
         }
     }
 
+    /// <summary>An enforcer whose "can the sinkhole resolve?" check answers from a script.</summary>
+    private WebsiteEnforcer GuardedEnforcer(SessionManager manager, ScriptedCheck check, EnforcementHealth health)
+        => new(manager, _cache, _system, NullLogger<WebsiteEnforcer>.Instance,
+            upstreamCheck: check.RunAsync, clock: _clock, health: health);
+
+    [Fact]
+    public async Task AnUnreachableUpstreamPreventsTheTakeover()
+    {
+        // Taking over DNS when the sinkhole can't resolve anything blocks the whole internet.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var health = new EnforcementHealth();
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(false), health);
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.False(_system.IsApplied);
+        Assert.Equal(0, _system.ApplyCount);
+        Assert.Equal(EnforcementStatus.Degraded, health.Status);
+        Assert.Contains("paused", health.Detail, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatBreaksDnsIsUndoneAtOnce()
+    {
+        // Tonight's outage: DNS worked until the takeover, which then broke it. The check right
+        // after applying catches that and puts the machine back.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var health = new EnforcementHealth();
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, false), health);
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.Equal(1, _system.ApplyCount);
+        Assert.False(_system.IsApplied);
+        Assert.True(_system.Restored);
+        Assert.Equal(EnforcementStatus.Degraded, health.Status);
+    }
+
+    [Fact]
+    public async Task AfterBackingOffItRetriesAndEngagesOnceDnsWorks()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var check = new ScriptedCheck(false, true, true);
+        var enforcer = GuardedEnforcer(manager, check, new EnforcementHealth());
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.False(_system.IsApplied);
+        Assert.Equal(1, check.Calls);   // held off: no re-check every tick during the backoff
+
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.True(_system.IsApplied);
+    }
+
+    [Fact]
+    public async Task DnsThatStopsWorkingWhileEngagedIsReleased()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, true, false, false), new EnforcementHealth());
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.True(_system.IsApplied);
+
+        _clock.Advance(TimeSpan.FromSeconds(30));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.True(_system.IsApplied);   // one failure is tolerated
+
+        _clock.Advance(TimeSpan.FromSeconds(30));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.False(_system.IsApplied);
+        Assert.True(_system.Restored);
+    }
+
+    [Fact]
+    public async Task AHealthyTakeoverIsNotCheckedEveryTick()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var check = new ScriptedCheck(true);
+        var enforcer = GuardedEnforcer(manager, check, new EnforcementHealth());
+
+        for (var i = 0; i < 5; i++)
+        {
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+            _clock.Advance(TimeSpan.FromSeconds(2));
+        }
+
+        Assert.Equal(2, check.Calls);   // before and after applying; next one is due at 30s
+        Assert.Equal(1, _system.ApplyCount);
+    }
+
+    /// <summary>Returns the scripted results in order, then repeats the last one.</summary>
+    private sealed class ScriptedCheck(params bool[] results)
+    {
+        public int Calls { get; private set; }
+
+        public Task<bool> RunAsync(CancellationToken ct)
+            => Task.FromResult(results[Math.Min(Calls++, results.Length - 1)]);
+    }
+
     private static EnforcementOptions EphemeralPorts(int dnsPort = 0) => new()
     {
         ModifySystem = false,

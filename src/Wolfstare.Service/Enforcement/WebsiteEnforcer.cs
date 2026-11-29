@@ -2,8 +2,10 @@ using System.Net;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Wolfstare.Core.Enforcement;
 using Wolfstare.Core.Rules;
 using Wolfstare.Core.Sessions;
+using Wolfstare.Core.Time;
 using Wolfstare.Enforcement;
 using Wolfstare.Enforcement.Apps;
 using Wolfstare.Enforcement.Dns;
@@ -22,6 +24,11 @@ namespace Wolfstare.Service.Enforcement;
 /// directly (which is what the tests use for determinism). System settings are applied once
 /// when website enforcement first engages and restored once when it disengages, not on every
 /// tick.
+///
+/// A takeover only engages, and only stays engaged, while the sinkhole can actually resolve
+/// (<see cref="TakeoverGuard"/>). Without that check a broken resolver turns a website block
+/// into a machine with no internet, which is what happened when the IPv6 listener was missing
+/// and the firewall rule blocked the service's own lookups.
 /// </summary>
 public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
 {
@@ -34,6 +41,13 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     private readonly EnforcementOptions? _options;
     private readonly EnforcementHealth? _health;
     private readonly ProcessWatcher? _watcher;
+    private readonly IClock _clock;
+    private readonly TakeoverGuard _guard;
+    private readonly Func<CancellationToken, Task<bool>> _upstreamCheck;
+
+    // The timer and the API's immediate refresh both call in; the takeover checks await the
+    // network, so two refreshes could otherwise interleave and both engage.
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
 
     // One sinkhole per loopback family. Takeover points IPv4 DNS at 127.0.0.1 and IPv6 DNS at
     // ::1, and each needs a resolver behind it.
@@ -44,14 +58,21 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     private bool _websiteEngaged;
     private bool _stopDenied;
 
-    /// <summary>Test constructor: collaborators only. Servers and refresh are driven explicitly.</summary>
+    /// <summary>
+    /// Test constructor: collaborators only. Servers and refresh are driven explicitly. Unless a
+    /// test supplies <paramref name="upstreamCheck"/>, resolution is assumed to work, so tests
+    /// that aren't about the takeover guard needn't run a sinkhole.
+    /// </summary>
     public WebsiteEnforcer(
         SessionManager manager,
         RuleSetCache cache,
         ISystemEnforcement system,
         ILogger<WebsiteEnforcer> logger,
         IAppEnforcement? app = null,
-        IServiceHardening? hardening = null)
+        IServiceHardening? hardening = null,
+        Func<CancellationToken, Task<bool>>? upstreamCheck = null,
+        IClock? clock = null,
+        EnforcementHealth? health = null)
     {
         _manager = manager;
         _cache = cache;
@@ -59,9 +80,14 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         _app = app ?? new NullAppEnforcement();
         _hardening = hardening ?? new NullServiceHardening();
         _logger = logger;
+        _upstreamCheck = upstreamCheck ?? (_ => Task.FromResult(true));
+        _clock = clock ?? new SystemClock();
+        _health = health;
+        _guard = TakeoverGuard.CreateDefault();
     }
 
     /// <summary>Hosted constructor: DI also supplies options, health, app enforcement, and the watcher.</summary>
+    [ActivatorUtilitiesConstructor]
     public WebsiteEnforcer(
         SessionManager manager,
         RuleSetCache cache,
@@ -71,12 +97,13 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         ILogger<WebsiteEnforcer> logger,
         IOptions<EnforcementOptions> options,
         EnforcementHealth health,
+        IClock clock,
         ProcessWatcher? watcher = null)
-        : this(manager, cache, system, logger, app, hardening)
+        : this(manager, cache, system, logger, app, hardening, clock: clock, health: health)
     {
         _options = options.Value;
-        _health = health;
         _watcher = watcher;
+        _upstreamCheck = SinkholeCanResolveAsync;
     }
 
     /// <summary>The sinkhole's bound endpoint once started; null before <see cref="StartServersAsync"/>.</summary>
@@ -147,6 +174,19 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     /// </summary>
     public async Task RefreshOnceAsync(CancellationToken ct)
     {
+        await _refreshGate.WaitAsync(ct);
+        try
+        {
+            await RefreshCoreAsync(ct);
+        }
+        finally
+        {
+            _refreshGate.Release();
+        }
+    }
+
+    private async Task RefreshCoreAsync(CancellationToken ct)
+    {
         var rules = await _manager.GetEffectiveRuleSetAsync(ct);
         _cache.Update(rules);
 
@@ -158,13 +198,21 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
 
         if (shouldEngageWebsite && !_websiteEngaged)
         {
-            await _system.ApplyAsync(rules, Listeners, ct);
-            _websiteEngaged = true;
+            await TryEngageWebsiteAsync(rules, ct);
         }
-        else if (!shouldEngageWebsite && _websiteEngaged)
+        else if (shouldEngageWebsite)
+        {
+            await CheckEngagedWebsiteAsync(ct);
+        }
+        else if (_websiteEngaged)
         {
             await _system.RestoreAsync(ct);
             _websiteEngaged = false;
+            _guard.Reset();
+        }
+        else
+        {
+            _guard.Reset();
         }
 
         // Deny the interactive user the right to stop the service while any block is active, so
@@ -189,6 +237,72 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         // gated on an engaged flag on purpose: that edge-triggering was what let orphans linger
         // across a restart. It is a no-op when ModifySystem is off.
         await _app.ApplyAsync(rules, ct);
+    }
+
+    /// <summary>
+    /// Engages the takeover only if the sinkhole can resolve, and confirms it still can
+    /// afterwards — the takeover itself (firewall, DNS settings) is what broke resolution
+    /// before, so checking only beforehand would not have caught it.
+    /// </summary>
+    private async Task TryEngageWebsiteAsync(RuleSet rules, CancellationToken ct)
+    {
+        if (!_guard.MayEngage(_clock.MonotonicMs)) return;
+
+        if (!await _upstreamCheck(ct))
+        {
+            _guard.EngageFailed(_clock.MonotonicMs);
+            _logger.LogError("The DNS sinkhole can't resolve; not taking over the machine's DNS.");
+            _health?.Degrade(
+                $"Website blocking was paused at {LocalTime()}: Wolfstare's DNS resolver couldn't reach its "
+                + "upstream servers, and taking over DNS would have cut off the internet. It retries automatically.");
+            return;
+        }
+
+        await _system.ApplyAsync(rules, Listeners, ct);
+        _websiteEngaged = true;
+
+        if (await _upstreamCheck(ct))
+        {
+            _guard.Engaged(_clock.MonotonicMs);
+            return;
+        }
+
+        _guard.EngageFailed(_clock.MonotonicMs);
+        await ReleaseBrokenTakeoverAsync("right after taking over DNS", ct);
+    }
+
+    /// <summary>While engaged, re-checks resolution on the guard's interval.</summary>
+    private async Task CheckEngagedWebsiteAsync(CancellationToken ct)
+    {
+        var now = _clock.MonotonicMs;
+        if (!_guard.CheckDue(now)) return;
+
+        if (_guard.RecordCheck(now, await _upstreamCheck(ct)))
+            await ReleaseBrokenTakeoverAsync("while website blocking was on", ct);
+    }
+
+    /// <summary>
+    /// Puts the machine's DNS back because the takeover stopped resolving. This unblocks
+    /// websites until the guard lets it engage again; see <see cref="TakeoverGuard"/> for why
+    /// that beats leaving the machine with no working DNS.
+    /// </summary>
+    private async Task ReleaseBrokenTakeoverAsync(string when, CancellationToken ct)
+    {
+        _logger.LogError("DNS lookups through the sinkhole failed {When}; restoring the machine's DNS.", when);
+        await _system.RestoreAsync(ct);
+        _websiteEngaged = false;
+        _health?.Degrade(
+            $"Website blocking was paused at {LocalTime()}: DNS lookups stopped working {when}, so Wolfstare "
+            + "put your network settings back rather than cut off the internet. It retries automatically.");
+    }
+
+    private string LocalTime() => _clock.UtcNow.ToLocalTime().ToString("HH:mm");
+
+    /// <summary>The production upstream check: can a running sinkhole resolve right now?</summary>
+    private async Task<bool> SinkholeCanResolveAsync(CancellationToken ct)
+    {
+        var sinkhole = _sinkhole ?? _sinkholeV6;
+        return sinkhole is not null && await sinkhole.CanResolveAsync(ct);
     }
 
     /// <summary>
