@@ -43,7 +43,10 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     private readonly ProcessWatcher? _watcher;
     private readonly IClock _clock;
     private readonly TakeoverGuard _guard;
-    private readonly Func<CancellationToken, Task<bool>> _upstreamCheck;
+    // Whether DNS works. The flag says whether the takeover is applied: before it is, only the
+    // sinkhole's upstream matters (the machine's own DNS isn't ours yet); after, the whole path
+    // through Windows' resolver must work too.
+    private readonly Func<bool, CancellationToken, Task<bool>> _dnsWorks;
 
     // The timer and the API's immediate refresh both call in; the takeover checks await the
     // network, so two refreshes could otherwise interleave and both engage.
@@ -80,7 +83,9 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         _app = app ?? new NullAppEnforcement();
         _hardening = hardening ?? new NullServiceHardening();
         _logger = logger;
-        _upstreamCheck = upstreamCheck ?? (_ => Task.FromResult(true));
+        _dnsWorks = upstreamCheck is null
+            ? (_, _) => Task.FromResult(true)
+            : (_, ct) => upstreamCheck(ct);
         _clock = clock ?? new SystemClock();
         _health = health;
         _guard = TakeoverGuard.CreateDefault();
@@ -103,7 +108,7 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     {
         _options = options.Value;
         _watcher = watcher;
-        _upstreamCheck = SinkholeCanResolveAsync;
+        _dnsWorks = DnsWorksAsync;
     }
 
     /// <summary>The sinkhole's bound endpoint once started; null before <see cref="StartServersAsync"/>.</summary>
@@ -248,9 +253,9 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     {
         if (!_guard.MayEngage(_clock.MonotonicMs)) return;
 
-        if (!await _upstreamCheck(ct))
+        if (!await _dnsWorks(false, ct))
         {
-            _guard.EngageFailed(_clock.MonotonicMs);
+            _guard.EngageRefused(_clock.MonotonicMs);
             _logger.LogError("The DNS sinkhole can't resolve; not taking over the machine's DNS.");
             _health?.Degrade(
                 $"Website blocking was paused at {LocalTime()}: Wolfstare's DNS resolver couldn't reach its "
@@ -258,10 +263,28 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
             return;
         }
 
-        await _system.ApplyAsync(rules, Listeners, ct);
+        try
+        {
+            await _system.ApplyAsync(rules, Listeners, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Some settings may have been written before the failure. If DNS still works, leave
+            // them: the next refresh retries the takeover, as it always has. If it doesn't, the
+            // half-applied takeover is stranding the machine and must come off.
+            _logger.LogError(ex, "Taking over the machine's DNS failed partway.");
+            if (!await _dnsWorks(true, ct))
+            {
+                _guard.EngageFailed(_clock.MonotonicMs);
+                await ReleaseBrokenTakeoverAsync("while Wolfstare was taking over DNS", ct);
+            }
+
+            return;
+        }
+
         _websiteEngaged = true;
 
-        if (await _upstreamCheck(ct))
+        if (await _dnsWorks(true, ct))
         {
             _guard.Engaged(_clock.MonotonicMs);
             return;
@@ -277,7 +300,7 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         var now = _clock.MonotonicMs;
         if (!_guard.CheckDue(now)) return;
 
-        if (_guard.RecordCheck(now, await _upstreamCheck(ct)))
+        if (_guard.RecordCheck(now, await _dnsWorks(true, ct)))
             await ReleaseBrokenTakeoverAsync("while website blocking was on", ct);
     }
 
@@ -298,11 +321,16 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
 
     private string LocalTime() => _clock.UtcNow.ToLocalTime().ToString("HH:mm");
 
-    /// <summary>The production upstream check: can a running sinkhole resolve right now?</summary>
-    private async Task<bool> SinkholeCanResolveAsync(CancellationToken ct)
+    /// <summary>
+    /// The production check. A running sinkhole must be able to reach its upstream; once the
+    /// takeover is applied, a lookup through Windows' own resolver must also get an answer.
+    /// </summary>
+    private async Task<bool> DnsWorksAsync(bool takeoverApplied, CancellationToken ct)
     {
         var sinkhole = _sinkhole ?? _sinkholeV6;
-        return sinkhole is not null && await sinkhole.CanResolveAsync(ct);
+        if (sinkhole is null || !await sinkhole.CanResolveAsync(ct)) return false;
+
+        return !takeoverApplied || await SystemResolverCheck.WorksAsync(ct);
     }
 
     /// <summary>

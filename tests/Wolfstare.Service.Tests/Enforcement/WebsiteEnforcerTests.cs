@@ -289,6 +289,79 @@ public sealed class WebsiteEnforcerTests
         Assert.Equal(1, _system.ApplyCount);
     }
 
+    [Fact]
+    public async Task BeingOfflineDoesNotLengthenTheWaitToEngage()
+    {
+        // Twenty minutes with no network, then it comes back: blocking resumes within one check
+        // interval, not after an escalated backoff.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var offline = Enumerable.Repeat(false, 40).Append(true).ToArray();
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(offline), new EnforcementHealth());
+
+        for (var i = 0; i < 40; i++)
+        {
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+            _clock.Advance(TimeSpan.FromSeconds(30));
+        }
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.True(_system.IsApplied);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatKeepsBreakingDnsWaitsLongerEachTime()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, false, true, false, true, false), new EnforcementHealth());
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);   // breaks: wait 1 min
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);   // breaks again: wait 2 min
+        Assert.Equal(2, _system.ApplyCount);
+
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(2, _system.ApplyCount);                       // still waiting
+
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(3, _system.ApplyCount);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatFailsPartwayIsUndoneIfDnsNoLongerWorks()
+    {
+        // Some settings written, then netsh failed. Whatever was written must not be left
+        // stranding the machine.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        _system.ThrowOnApply = true;
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, false), new EnforcementHealth());
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.True(_system.Restored);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatFailsPartwayButStillResolvesIsRetried()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        _system.ThrowOnApply = true;
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true), new EnforcementHealth());
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        _system.ThrowOnApply = false;
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.False(_system.Restored);
+        Assert.Equal(2, _system.ApplyCount);
+        Assert.True(_system.IsApplied);
+    }
+
     /// <summary>Returns the scripted results in order, then repeats the last one.</summary>
     private sealed class ScriptedCheck(params bool[] results)
     {
@@ -456,12 +529,17 @@ public sealed class WebsiteEnforcerTests
 
         public DnsListeners? LastListeners { get; private set; }
 
+        /// <summary>Simulates netsh failing partway through a takeover.</summary>
+        public bool ThrowOnApply { get; set; }
+
         public Task ApplyAsync(RuleSet rules, DnsListeners listeners, CancellationToken ct)
         {
             LastListeners = listeners;
+            ApplyCount++;
+            if (ThrowOnApply) throw new InvalidOperationException("netsh failed");
+
             IsApplied = true;
             Restored = false;
-            ApplyCount++;
             return Task.CompletedTask;
         }
 

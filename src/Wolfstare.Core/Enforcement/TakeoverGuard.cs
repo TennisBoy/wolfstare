@@ -17,6 +17,11 @@ namespace Wolfstare.Core.Enforcement;
 ///
 /// Times are monotonic milliseconds (<see cref="Time.IClock.MonotonicMs"/>), so changing the
 /// clock can't shorten a backoff.
+///
+/// Only a takeover that broke resolution escalates the backoff (<see cref="EngageFailed"/>).
+/// Declining to engage because the resolver is already unreachable — the machine is offline —
+/// harms nothing, so it retries on the check interval (<see cref="EngageRefused"/>); otherwise
+/// an hour offline would leave half an hour unblocked once the network came back.
 /// </summary>
 public sealed class TakeoverGuard(TimeSpan checkInterval, int failuresToRelease, TimeSpan firstBackoff, TimeSpan maxBackoff)
 {
@@ -34,8 +39,17 @@ public sealed class TakeoverGuard(TimeSpan checkInterval, int failuresToRelease,
     public bool MayEngage(long nowMs) => nowMs >= _retryAtMs;
 
     /// <summary>
-    /// Resolution failed before engaging, right after, or while engaged: hold off for the
-    /// backoff, which doubles each time up to the cap.
+    /// Resolution wasn't working before engaging, so the takeover was not attempted. Try again
+    /// after one check interval; the backoff is untouched.
+    /// </summary>
+    public void EngageRefused(long nowMs)
+    {
+        _retryAtMs = nowMs + (long)checkInterval.TotalMilliseconds;
+    }
+
+    /// <summary>
+    /// Resolution broke once the takeover was applied — right after, or while engaged: hold off
+    /// for the backoff, which doubles each time up to the cap.
     /// </summary>
     public void EngageFailed(long nowMs)
     {

@@ -52,6 +52,35 @@ public sealed class TakeoverGuardTests
     }
 
     [Fact]
+    public void ARefusedEngageRetriesOnTheCheckIntervalWithoutEscalating()
+    {
+        // Not taking over harms nothing, so being offline for an hour must not leave a
+        // half-hour window of no blocking when the network comes back.
+        var guard = NewGuard();
+        long now = 0;
+
+        for (var i = 0; i < 10; i++)
+        {
+            guard.EngageRefused(now);
+            Assert.False(guard.MayEngage(now + Ms(Interval) - 1));
+            Assert.True(guard.MayEngage(now + Ms(Interval)));
+            now += Ms(Interval);
+        }
+    }
+
+    [Fact]
+    public void ARefusalDoesNotResetTheBackoffOfEarlierBreakage()
+    {
+        var guard = NewGuard();
+        guard.EngageFailed(nowMs: 0);                       // next failure waits 2 min
+        guard.EngageRefused(nowMs: Ms(FirstBackoff));
+
+        guard.EngageFailed(nowMs: Ms(FirstBackoff) + Ms(Interval));
+
+        Assert.False(guard.MayEngage(Ms(FirstBackoff) + Ms(Interval) + Ms(TimeSpan.FromMinutes(2)) - 1));
+    }
+
+    [Fact]
     public void AnEngagedTakeoverIsCheckedOnTheInterval()
     {
         var guard = NewGuard();
