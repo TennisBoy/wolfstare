@@ -191,6 +191,266 @@ public sealed class WebsiteEnforcerTests
         }
     }
 
+    /// <summary>An enforcer whose "can the sinkhole resolve?" check answers from a script.</summary>
+    private WebsiteEnforcer GuardedEnforcer(SessionManager manager, ScriptedCheck check, EnforcementHealth health)
+        => new(manager, _cache, _system, NullLogger<WebsiteEnforcer>.Instance,
+            upstreamCheck: check.RunAsync, clock: _clock, health: health);
+
+    [Fact]
+    public async Task AnUnreachableUpstreamPreventsTheTakeover()
+    {
+        // Taking over DNS when the sinkhole can't resolve anything blocks the whole internet.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var health = new EnforcementHealth();
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(false), health);
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.False(_system.IsApplied);
+        Assert.Equal(0, _system.ApplyCount);
+        Assert.Equal(EnforcementStatus.Degraded, health.Status);
+        Assert.Contains("paused", health.Detail, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatBreaksDnsIsUndoneAtOnce()
+    {
+        // Tonight's outage: DNS worked until the takeover, which then broke it. The check right
+        // after applying catches that and puts the machine back.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var health = new EnforcementHealth();
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, false), health);
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.Equal(1, _system.ApplyCount);
+        Assert.False(_system.IsApplied);
+        Assert.True(_system.Restored);
+        Assert.Equal(EnforcementStatus.Degraded, health.Status);
+    }
+
+    [Fact]
+    public async Task AfterBackingOffItRetriesAndEngagesOnceDnsWorks()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var check = new ScriptedCheck(false, true, true);
+        var enforcer = GuardedEnforcer(manager, check, new EnforcementHealth());
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.False(_system.IsApplied);
+        Assert.Equal(1, check.Calls);   // held off: no re-check every tick during the backoff
+
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.True(_system.IsApplied);
+    }
+
+    [Fact]
+    public async Task DnsThatStopsWorkingWhileEngagedIsReleased()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, true, false, false), new EnforcementHealth());
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.True(_system.IsApplied);
+
+        _clock.Advance(TimeSpan.FromSeconds(30));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.True(_system.IsApplied);   // one failure is tolerated
+
+        _clock.Advance(TimeSpan.FromSeconds(30));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.False(_system.IsApplied);
+        Assert.True(_system.Restored);
+    }
+
+    [Fact]
+    public async Task AHealthyTakeoverIsNotCheckedEveryTick()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var check = new ScriptedCheck(true);
+        var enforcer = GuardedEnforcer(manager, check, new EnforcementHealth());
+
+        for (var i = 0; i < 5; i++)
+        {
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+            _clock.Advance(TimeSpan.FromSeconds(2));
+        }
+
+        Assert.Equal(2, check.Calls);   // before and after applying; next one is due at 30s
+        Assert.Equal(1, _system.ApplyCount);
+    }
+
+    [Fact]
+    public async Task BeingOfflineDoesNotLengthenTheWaitToEngage()
+    {
+        // Twenty minutes with no network, then it comes back: blocking resumes within one check
+        // interval, not after an escalated backoff.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var offline = Enumerable.Repeat(false, 40).Append(true).ToArray();
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(offline), new EnforcementHealth());
+
+        for (var i = 0; i < 40; i++)
+        {
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+            _clock.Advance(TimeSpan.FromSeconds(30));
+        }
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.True(_system.IsApplied);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatKeepsBreakingDnsWaitsLongerEachTime()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, false, true, false, true, false), new EnforcementHealth());
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);   // breaks: wait 1 min
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);   // breaks again: wait 2 min
+        Assert.Equal(2, _system.ApplyCount);
+
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(2, _system.ApplyCount);                       // still waiting
+
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(3, _system.ApplyCount);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatFailsPartwayIsUndoneIfDnsNoLongerWorks()
+    {
+        // Some settings written, then netsh failed. Whatever was written must not be left
+        // stranding the machine.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        _system.ThrowOnApply = true;
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, false), new EnforcementHealth());
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.True(_system.Restored);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatFailsPartwayButStillResolvesIsRetried()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        _system.ThrowOnApply = true;
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true), new EnforcementHealth());
+
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        _system.ThrowOnApply = false;
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.False(_system.Restored);
+        Assert.Equal(2, _system.ApplyCount);
+        Assert.True(_system.IsApplied);
+    }
+
+    /// <summary>Returns the scripted results in order, then repeats the last one.</summary>
+    private sealed class ScriptedCheck(params bool[] results)
+    {
+        public int Calls { get; private set; }
+
+        public Task<bool> RunAsync(CancellationToken ct)
+            => Task.FromResult(results[Math.Min(Calls++, results.Length - 1)]);
+    }
+
+    private static EnforcementOptions EphemeralPorts(int dnsPort = 0) => new()
+    {
+        ModifySystem = false,
+        DnsPort = dnsPort,
+        ProxyPort = 0,
+        TransparentHttpPort = 0,
+        TransparentTlsPort = 0,
+        Upstreams = ["1.1.1.1"],
+    };
+
+    [Fact]
+    public async Task TheSinkholeAnswersOnTheIpv6LoopbackToo()
+    {
+        // Takeover points IPv6 DNS at ::1. A sinkhole that listened only on 127.0.0.1 left
+        // Windows asking an address nobody answered, and the whole internet went dark.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = NewEnforcer(manager);
+
+        await enforcer.StartServersAsync(EphemeralPorts(), CancellationToken.None);
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        try
+        {
+            var v6 = Assert.Single(enforcer.DnsEndpoints, e => e.AddressFamily == AddressFamily.InterNetworkV6);
+            Assert.Equal(IPAddress.IPv6Loopback, v6.Address);
+
+            var response = await AskDns(v6, DnsQuery("reddit.com"));
+            Assert.Equal(IPAddress.Loopback, new IPAddress(response[^4..]));
+        }
+        finally
+        {
+            await enforcer.StopServersAsync();
+        }
+    }
+
+    [Fact]
+    public async Task TakeoverIsToldBothLoopbacksAreListening()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = NewEnforcer(manager);
+
+        await enforcer.StartServersAsync(EphemeralPorts(), CancellationToken.None);
+        try
+        {
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+            Assert.Equal(new DnsListeners(Ipv4: true, Ipv6: true), _system.LastListeners);
+        }
+        finally
+        {
+            await enforcer.StopServersAsync();
+        }
+    }
+
+    [Fact]
+    public async Task AnIpv6PortThatCannotBeBoundIsNotPointedAt()
+    {
+        // If ::1 can't be bound, pointing IPv6 DNS at it would recreate the outage. IPv4 still
+        // serves, so the takeover goes ahead for IPv4 alone.
+        using var squatter = new UdpClient(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+        var takenPort = ((IPEndPoint)squatter.Client.LocalEndPoint!).Port;
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = NewEnforcer(manager);
+        var health = new EnforcementHealth();
+
+        await enforcer.StartServersAsync(EphemeralPorts(takenPort), CancellationToken.None, health);
+        try
+        {
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+            Assert.Equal(new DnsListeners(Ipv4: true, Ipv6: false), _system.LastListeners);
+            Assert.Equal(EnforcementStatus.Degraded, health.Status);
+        }
+        finally
+        {
+            await enforcer.StopServersAsync();
+        }
+    }
+
     /// <summary>A minimal type-A DNS query, enough to exercise the sinkhole end to end.</summary>
     private static byte[] DnsQuery(string name)
     {
@@ -208,7 +468,8 @@ public sealed class WebsiteEnforcerTests
 
     private static async Task<byte[]> AskDns(IPEndPoint endpoint, byte[] query)
     {
-        using var client = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new UdpClient(new IPEndPoint(
+            endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, 0));
         await client.SendAsync(query, endpoint);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
@@ -266,11 +527,19 @@ public sealed class WebsiteEnforcerTests
 
         public int ApplyCount { get; private set; }
 
-        public Task ApplyAsync(RuleSet rules, CancellationToken ct)
+        public DnsListeners? LastListeners { get; private set; }
+
+        /// <summary>Simulates netsh failing partway through a takeover.</summary>
+        public bool ThrowOnApply { get; set; }
+
+        public Task ApplyAsync(RuleSet rules, DnsListeners listeners, CancellationToken ct)
         {
+            LastListeners = listeners;
+            ApplyCount++;
+            if (ThrowOnApply) throw new InvalidOperationException("netsh failed");
+
             IsApplied = true;
             Restored = false;
-            ApplyCount++;
             return Task.CompletedTask;
         }
 

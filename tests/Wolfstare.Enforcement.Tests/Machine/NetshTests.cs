@@ -108,10 +108,12 @@ public class NetshTests
     }
 
     [Fact]
-    public void FirewallBlockRuleExcludesTheServiceExecutable()
+    public void FirewallBlockRuleAppliesToEveryProgram()
     {
-        var args = Netsh.AddFirewallBlockRuleArguments(
-            "Wolfstare-DNS-Egress", "out", "UDP", "53", @"C:\Program Files\Wolfstare\Wolfstare.Service.exe");
+        // netsh's program= means "this rule applies only to that program". The old rule used it
+        // to mean "everyone except", and so blocked the service's own upstream lookups while
+        // leaving every other program free to bypass the sinkhole.
+        var args = Netsh.AddFirewallBlockRuleArguments("Wolfstare-DNS-Egress", "out", "UDP", "53");
 
         Assert.Contains("advfirewall firewall add rule", args);
         Assert.Contains("name=\"Wolfstare-DNS-Egress\"", args);
@@ -119,6 +121,41 @@ public class NetshTests
         Assert.Contains("action=block", args);
         Assert.Contains("protocol=UDP", args);
         Assert.Contains("remoteport=53", args);
+        Assert.DoesNotContain("program=", args);
+        Assert.Contains($"remoteip={Netsh.NonLoopbackAddresses}", args);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("127.255.0.9", false)]
+    [InlineData("::1", false)]
+    [InlineData("8.8.8.8", true)]
+    [InlineData("192.168.2.1", true)]
+    [InlineData("1.1.1.1", true)]
+    [InlineData("126.255.255.255", true)]
+    [InlineData("128.0.0.0", true)]
+    [InlineData("2001:4860:4860::8888", true)]
+    [InlineData("fe80::1", true)]
+    public void TheFirewallScopeCoversEveryResolverButTheLoopbacks(string address, bool covered)
+    {
+        // Windows' own DNS client talks to the sinkhole over loopback; blocking that would take
+        // down every lookup on the machine.
+        var ip = System.Net.IPAddress.Parse(address);
+        var inScope = Netsh.NonLoopbackAddresses.Split(',').Any(range => InRange(range, ip));
+        Assert.Equal(covered, inScope);
+    }
+
+    private static bool InRange(string range, System.Net.IPAddress ip)
+    {
+        var bounds = range.Split('-');
+        var low = System.Net.IPAddress.Parse(bounds[0]);
+        var high = System.Net.IPAddress.Parse(bounds[^1]);
+        if (low.AddressFamily != ip.AddressFamily) return false;
+
+        static System.Numerics.BigInteger Value(System.Net.IPAddress a)
+            => new(a.GetAddressBytes(), isUnsigned: true, isBigEndian: true);
+
+        return Value(ip) >= Value(low) && Value(ip) <= Value(high);
     }
 
     [Fact]

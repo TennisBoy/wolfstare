@@ -16,7 +16,7 @@ mechanisms. Phase plans live in `docs/superpowers/plans/`.
 
 ```bash
 dotnet build                                   # build the solution
-dotnet test                                    # full suite (362 tests)
+dotnet test                                    # full suite (428 tests)
 cd web && npm run build                        # build the UI into the service's wwwroot
 dotnet test --filter StopPolicyTests           # one test class
 dotnet test --filter "FullyQualifiedName~Time" # one namespace
@@ -147,6 +147,26 @@ flag, so orphans self-clear within a refresh interval across restarts and crashe
 this — the old model — is what stranded an app as blocked with no session to unlock; don't
 reintroduce it. `WebsiteEnforcer.RefreshOnceAsync` therefore calls `_app.ApplyAsync` on every
 tick unconditionally, while the website half stays edge-triggered via `_websiteEngaged`.
+
+### A website takeover must never strand the network
+
+On 2026-11-28 the first website block on a real install took the machine offline for hours:
+IPv6 DNS pointed at `::1` with no sinkhole listening there, and the egress firewall rule (with
+`program=`, which means "only this program") blocked the service's own upstream lookups.
+`docs/learnings/2026-11-28-dns-takeover-outage.md` has the story. What holds now:
+
+- DNS is only pointed at a loopback the sinkhole is serving on (`DnsListeners`, and the pure
+  `WindowsSystemEnforcement.BuildCatalog`, which is tested).
+- The firewall blocks plain DNS for **every** program; the service resolves over
+  DNS-over-HTTPS (`DnsUpstreams`). Windows Firewall cannot exempt a program from a block rule —
+  don't reintroduce `program=`.
+- `TakeoverGuard` refuses or releases a takeover when DNS doesn't work: the sinkhole's
+  upstream before engaging, plus Windows' own resolver end to end afterwards
+  (`SystemResolverCheck`). Releasing unblocks websites while DNS is broken: a deliberate
+  exception to failing closed (spec §7.4). Keep it. Only post-takeover breakage escalates the
+  backoff; being offline must not, or reconnecting would leave a long unblocked window.
+- Anything that runs netsh is untested by construction. Verify a new command on a real machine
+  (a disabled throwaway rule is harmless) before trusting it.
 
 ### Service, integrity, and the UI
 

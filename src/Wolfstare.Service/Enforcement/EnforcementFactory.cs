@@ -30,7 +30,6 @@ public static class EnforcementFactory
             Mutator(services, paths, options),
             services.GetRequiredService<IProcessRunner>(),
             ProxyServer(options),
-            ServiceExePath(),
             CurrentUserSid(),
             services.GetRequiredService<ILogger<WindowsSystemEnforcement>>());
     }
@@ -80,7 +79,6 @@ public static class EnforcementFactory
             services.GetRequiredService<IProcessRunner>(),
             ProxyServer(options),
             StubPath(options),
-            ServiceExePath(),
             CurrentUserSid());
 
         return new JournalledMutator(services.GetRequiredService<IMutationJournal>(), resolver.Resolve);
@@ -90,8 +88,6 @@ public static class EnforcementFactory
         => services.GetRequiredService<IOptions<EnforcementOptions>>().Value;
 
     private static string ProxyServer(EnforcementOptions options) => $"127.0.0.1:{options.ProxyPort}";
-
-    private static string ServiceExePath() => Environment.ProcessPath ?? "Wolfstare.Service.exe";
 
     private static string StubPath(EnforcementOptions options)
         => options.StubPath ?? Path.Combine(AppContext.BaseDirectory, "Wolfstare.BlockStub.exe");

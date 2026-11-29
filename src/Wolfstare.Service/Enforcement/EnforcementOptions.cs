@@ -24,8 +24,16 @@ public sealed class EnforcementOptions
 
     public int RefreshSeconds { get; init; } = 2;
 
-    /// <summary>Fallback resolvers, used only if the machine's own could not be captured.</summary>
-    public IReadOnlyList<string> Upstreams { get; init; } = ["1.1.1.1", "8.8.8.8"];
+    /// <summary>
+    /// Where the sinkhole forwards permitted lookups. Empty means the DNS-over-HTTPS defaults
+    /// (<see cref="Wolfstare.Enforcement.Dns.DnsUpstreams.Defaults"/>), which work with the
+    /// takeover's firewall blocking plain DNS for every program, the service included.
+    ///
+    /// Empty rather than the defaults themselves because the configuration binder appends to an
+    /// array that already has elements: configured upstreams would be added to the defaults,
+    /// never replace them.
+    /// </summary>
+    public IReadOnlyList<string> Upstreams { get; init; } = [];
 
     /// <summary>
     /// Full path to the block stub. Must be a world-runnable location (e.g. Program Files) so a
