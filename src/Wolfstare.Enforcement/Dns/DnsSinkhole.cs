@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
@@ -8,7 +7,8 @@ namespace Wolfstare.Enforcement.Dns;
 
 /// <summary>
 /// A local DNS resolver that answers blocked names with loopback and forwards everything else
-/// to the upstream resolvers captured before takeover (spec §7.1).
+/// to its upstream resolvers (spec §7.1) — DNS-over-HTTPS in production (see
+/// <see cref="DnsUpstreams.Defaults"/>).
 ///
 /// UDP only. Clients fall back to TCP when a UDP answer is truncated, and nothing this server
 /// generates is ever large enough to truncate; permitted TCP lookups fail, which is visible
@@ -16,10 +16,19 @@ namespace Wolfstare.Enforcement.Dns;
 /// </summary>
 public sealed class DnsSinkhole(
     RuleSetCache rules,
-    IReadOnlyList<IPEndPoint> upstreams,
-    ILogger logger,
-    TimeSpan? upstreamTimeout = null) : IAsyncDisposable
+    IReadOnlyList<IDnsUpstream> upstreams,
+    ILogger logger) : IAsyncDisposable
 {
+    /// <summary>Plain UDP upstreams, for tests and dev runs.</summary>
+    public DnsSinkhole(
+        RuleSetCache rules, IReadOnlyList<IPEndPoint> upstreams, ILogger logger, TimeSpan? upstreamTimeout = null)
+        : this(
+            rules,
+            upstreams.Select(u => (IDnsUpstream)new UdpUpstream(u, upstreamTimeout ?? TimeSpan.FromSeconds(2))).ToList(),
+            logger)
+    {
+    }
+
     /// <summary>
     /// SIO_UDP_CONNRESET. Without disabling it, Windows reports an ICMP "port unreachable" from
     /// an earlier send as an exception on the next receive, and a single client that closed its
@@ -27,7 +36,6 @@ public sealed class DnsSinkhole(
     /// </summary>
     private const IOControlCode UdpConnReset = (IOControlCode)(-1744830452);
 
-    private readonly TimeSpan _upstreamTimeout = upstreamTimeout ?? TimeSpan.FromSeconds(2);
     private readonly CancellationTokenSource _stopping = new();
     private UdpClient? _socket;
     private Task? _receiveLoop;
@@ -63,7 +71,7 @@ public sealed class DnsSinkhole(
         }
 
         var local = (IPEndPoint)socket.Client.LocalEndPoint!;
-        if (upstreams.Any(u => u.Equals(local)))
+        if (upstreams.OfType<UdpUpstream>().Any(u => u.Endpoint.Equals(local)))
         {
             socket.Dispose();
 
@@ -140,44 +148,17 @@ public sealed class DnsSinkhole(
     }
 
     /// <summary>
-    /// Tries each upstream in order and returns the first reply whose ID matches. A reply with
-    /// the wrong ID is discarded — relaying it could hand a client an address meant for a
-    /// different query, or one injected by a spoofer. Returns null when every upstream fails.
+    /// Tries each upstream in order and returns the first reply. Each upstream discards a reply
+    /// that does not answer this query's ID. Returns null when every upstream fails.
     /// </summary>
     private async Task<byte[]?> ForwardAsync(byte[] query, ushort id, CancellationToken ct)
     {
         foreach (var upstream in upstreams)
         {
-            using var client = new UdpClient(upstream.AddressFamily);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(_upstreamTimeout);
+            var reply = await upstream.ExchangeAsync(query, id, ct);
+            if (reply is not null) return reply;
 
-            try
-            {
-                // Connecting filters out datagrams from any address other than the upstream.
-                client.Connect(upstream);
-                await client.SendAsync(query, timeout.Token);
-
-                while (true)
-                {
-                    var reply = (await client.ReceiveAsync(timeout.Token)).Buffer;
-
-                    if (reply.Length >= 12
-                        && BinaryPrimitives.ReadUInt16BigEndian(reply) == id
-                        && (reply[2] & 0x80) != 0)
-                    {
-                        return reply;
-                    }
-                }
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                logger.LogDebug("Upstream {Upstream} timed out.", upstream);
-            }
-            catch (SocketException ex)
-            {
-                logger.LogDebug(ex, "Upstream {Upstream} failed.", upstream);
-            }
+            logger.LogDebug("Upstream {Upstream} did not answer.", upstream);
         }
 
         return null;

@@ -148,6 +148,23 @@ public sealed class DnsSinkholeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ForwardsThroughANonUdpUpstream()
+    {
+        // In production the upstream is DNS-over-HTTPS; the sinkhole must not care which.
+        var reply = "ANSWER"u8.ToArray();
+        _sinkhole = new DnsSinkhole(_cache, new IDnsUpstream[] { new FixedUpstream(reply) }, NullLogger.Instance);
+        await _sinkhole.StartAsync(new IPEndPoint(IPAddress.Loopback, 0), CancellationToken.None);
+
+        Assert.Equal(reply, await Ask(_sinkhole, DnsMessageTests.Query("example.com")));
+    }
+
+    private sealed class FixedUpstream(byte[] reply) : IDnsUpstream
+    {
+        public Task<byte[]?> ExchangeAsync(byte[] query, ushort id, CancellationToken ct)
+            => Task.FromResult<byte[]?>(reply);
+    }
+
+    [Fact]
     public async Task GarbagePacketIsDroppedAndTheServerKeepsServing()
     {
         Block("reddit.com");

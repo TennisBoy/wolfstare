@@ -64,14 +64,13 @@ public sealed class WindowsSystemEnforcement : ISystemEnforcement
         ISystemMutator mutator,
         IProcessRunner runner,
         string proxyServer,
-        string serviceExecutablePath,
         string userSid,
         ILogger<WindowsSystemEnforcement> logger)
     {
         _mutator = mutator;
         _logger = logger;
         _catalog = listeners => BuildCatalog(
-            runner, ActiveInterfaceNames().ToList(), listeners, proxyServer, serviceExecutablePath, userSid);
+            runner, ActiveInterfaceNames().ToList(), listeners, proxyServer, userSid);
     }
 
     public async Task ApplyAsync(RuleSet rules, DnsListeners listeners, CancellationToken ct)
@@ -101,7 +100,6 @@ public sealed class WindowsSystemEnforcement : ISystemEnforcement
         IReadOnlyList<string> interfaceNames,
         DnsListeners listeners,
         string proxyServer,
-        string serviceExecutablePath,
         string userSid)
     {
         var catalog = new List<(ISystemSetting, string?)>();
@@ -121,12 +119,8 @@ public sealed class WindowsSystemEnforcement : ISystemEnforcement
         var proxy = new SystemProxySetting(userSid, proxyServer);
         catalog.Add((proxy, proxy.DesiredValue));
 
-        catalog.Add((
-            new FirewallRuleSetting(runner, "Wolfstare-DNS-Egress-UDP", "out", "UDP", "53", serviceExecutablePath),
-            FirewallRuleSetting.PresentMarker));
-        catalog.Add((
-            new FirewallRuleSetting(runner, "Wolfstare-DNS-Egress-DoT", "out", "TCP", "853", serviceExecutablePath),
-            FirewallRuleSetting.PresentMarker));
+        foreach (var rule in FirewallRules.All(runner))
+            catalog.Add((rule, FirewallRuleSetting.PresentMarker));
 
         foreach (var policy in BrowserDohPolicies.All)
             catalog.Add((policy, BrowserDohPolicies.DesiredValueFor(policy)));
@@ -143,4 +137,25 @@ public sealed class WindowsSystemEnforcement : ISystemEnforcement
             yield return nic.Name;
         }
     }
+}
+
+/// <summary>
+/// The firewall rules a takeover adds: plain DNS on UDP and TCP 53, and DNS-over-TLS on 853,
+/// blocked for every program. Shared by the takeover and by crash-recovery restore, so a rule
+/// added here is one the resolver can always rebuild from its journal key.
+/// </summary>
+public static class FirewallRules
+{
+    private static readonly (string Name, string Protocol, string Port)[] Rules =
+    [
+        ("Wolfstare-DNS-Egress-UDP", "UDP", "53"),
+        ("Wolfstare-DNS-Egress-TCP", "TCP", "53"),
+        ("Wolfstare-DNS-Egress-DoT", "TCP", "853"),
+    ];
+
+    public static IEnumerable<FirewallRuleSetting> All(IProcessRunner runner)
+        => Rules.Select(r => new FirewallRuleSetting(runner, r.Name, "out", r.Protocol, r.Port));
+
+    public static FirewallRuleSetting? ByName(IProcessRunner runner, string name)
+        => All(runner).FirstOrDefault(r => r.Key == $"firewall:{name}");
 }

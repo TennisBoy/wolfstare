@@ -12,7 +12,7 @@ public sealed class TakeoverCatalogTests
 {
     private static IReadOnlyList<(string Key, string? Desired)> Catalog(DnsListeners listeners)
         => WindowsSystemEnforcement
-            .BuildCatalog(new NoRunner(), ["Wi-Fi"], listeners, "127.0.0.1:8080", @"C:\Wolfstare\Wolfstare.Service.exe", "S-1-5-21-1")
+            .BuildCatalog(new NoRunner(), ["Wi-Fi"], listeners, "127.0.0.1:8080", "S-1-5-21-1")
             .Select(e => (e.Setting.Key, e.Desired))
             .ToList();
 
@@ -39,6 +39,27 @@ public sealed class TakeoverCatalogTests
     {
         // Firewalling DNS with no resolver of our own to answer is an outage, not a block.
         Assert.Empty(Catalog(DnsListeners.None));
+    }
+
+    [Fact]
+    public void PlainDnsIsSealedOnUdpAndTcpAlongWithDnsOverTls()
+    {
+        var keys = Catalog(new DnsListeners(Ipv4: true, Ipv6: true)).Select(e => e.Key).ToList();
+
+        Assert.Contains("firewall:Wolfstare-DNS-Egress-UDP", keys);
+        Assert.Contains("firewall:Wolfstare-DNS-Egress-TCP", keys);
+        Assert.Contains("firewall:Wolfstare-DNS-Egress-DoT", keys);
+    }
+
+    [Theory]
+    [InlineData("firewall:Wolfstare-DNS-Egress-UDP")]
+    [InlineData("firewall:Wolfstare-DNS-Egress-TCP")]
+    [InlineData("firewall:Wolfstare-DNS-Egress-DoT")]
+    public void EveryFirewallRuleCanBeRestoredFromItsJournalKey(string key)
+    {
+        // A rule the resolver can't rebuild from its key is never removed after a crash.
+        var resolver = new SystemSettingResolver(new NoRunner(), "127.0.0.1:8080", @"C:\stub.exe", "S-1-5-21-1");
+        Assert.Equal(key, resolver.Resolve(key)?.Key);
     }
 
     private sealed class NoRunner : IProcessRunner

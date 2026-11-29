@@ -18,7 +18,6 @@ public sealed class SystemSettingResolver(
     IProcessRunner runner,
     string proxyServer,
     string stubPath,
-    string serviceExecutablePath,
     string userSid)
 {
     public ISystemSetting? Resolve(string key)
@@ -44,17 +43,10 @@ public sealed class SystemSettingResolver(
 
     private ISystemSetting? ResolveFirewall(string key)
     {
-        // firewall:{ruleName}. The two rules are fixed, so restore rebuilds them by name; only
-        // the name matters for the delete a restore performs.
+        // firewall:{ruleName}. The rules are fixed, so restore rebuilds them by name; only the
+        // name matters for the delete a restore performs.
         var ruleName = key.Split(':', 2).ElementAtOrDefault(1);
-        return ruleName switch
-        {
-            "Wolfstare-DNS-Egress-UDP" => new FirewallRuleSetting(
-                runner, ruleName, "out", "UDP", "53", serviceExecutablePath),
-            "Wolfstare-DNS-Egress-DoT" => new FirewallRuleSetting(
-                runner, ruleName, "out", "TCP", "853", serviceExecutablePath),
-            _ => null,
-        };
+        return ruleName is null ? null : FirewallRules.ByName(runner, ruleName);
     }
 
     private static ISystemSetting? ResolveRegistry(string key)

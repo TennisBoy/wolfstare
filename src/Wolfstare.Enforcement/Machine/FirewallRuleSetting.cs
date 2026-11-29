@@ -3,9 +3,9 @@ using Wolfstare.Core.Enforcement;
 namespace Wolfstare.Enforcement.Machine;
 
 /// <summary>
-/// A Windows Firewall block rule for outbound DNS to anything but the service, used to seal the
-/// DoH and rogue-resolver escape routes (spec §7.2). Present when the value is "present", absent
-/// when null.
+/// A Windows Firewall block rule for outbound DNS from every program to anything but loopback,
+/// so nothing can resolve around the sinkhole (spec §7.2). The service is not exempt — it
+/// resolves over HTTPS. Present when the value is "present", absent when null.
 ///
 /// Uses ordinary firewall rules via netsh advfirewall rather than raw WFP: port-based egress
 /// denial is expressible this way with a fraction of the P/Invoke surface, and the rules are
@@ -16,8 +16,7 @@ public sealed class FirewallRuleSetting(
     string ruleName,
     string direction,
     string protocol,
-    string remotePort,
-    string excludedProgram) : ISystemSetting
+    string remotePort) : ISystemSetting
 {
     public const string PresentMarker = "present";
 
@@ -44,7 +43,7 @@ public sealed class FirewallRuleSetting(
 
         var result = await runner.RunAsync(
             "netsh",
-            Netsh.AddFirewallBlockRuleArguments(ruleName, direction, protocol, remotePort, excludedProgram),
+            Netsh.AddFirewallBlockRuleArguments(ruleName, direction, protocol, remotePort),
             ct);
 
         if (!result.Succeeded)

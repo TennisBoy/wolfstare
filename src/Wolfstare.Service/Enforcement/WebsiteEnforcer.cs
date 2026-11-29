@@ -40,6 +40,7 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     private DnsSinkhole? _sinkhole;
     private DnsSinkhole? _sinkholeV6;
     private BlockProxy? _proxy;
+    private HttpClient? _upstreamHttp;
     private bool _websiteEngaged;
     private bool _stopDenied;
 
@@ -196,7 +197,16 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     /// </summary>
     public async Task StartServersAsync(EnforcementOptions options, CancellationToken ct, EnforcementHealth? health = null)
     {
-        var upstreams = ParseUpstreams(options.Upstreams);
+        // DoH upstreams are addressed by IP and must never go through our own block proxy,
+        // which the takeover registers as the system proxy.
+        var timeout = TimeSpan.FromSeconds(2);
+        _upstreamHttp = new HttpClient(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            ConnectTimeout = timeout,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        });
+        var upstreams = DnsUpstreams.Parse(options.Upstreams, _upstreamHttp, timeout);
 
         _sinkhole = new DnsSinkhole(_cache, upstreams, _logger);
         try
@@ -250,23 +260,11 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         if (_proxy is not null) await _proxy.DisposeAsync();
         if (_sinkhole is not null) await _sinkhole.DisposeAsync();
         if (_sinkholeV6 is not null) await _sinkholeV6.DisposeAsync();
+        _upstreamHttp?.Dispose();
         _proxy = null;
         _sinkhole = null;
         _sinkholeV6 = null;
-    }
-
-    private static IReadOnlyList<IPEndPoint> ParseUpstreams(IReadOnlyList<string> upstreams)
-    {
-        var endpoints = new List<IPEndPoint>();
-        foreach (var entry in upstreams)
-        {
-            var parts = entry.Split(':', 2);
-            if (!IPAddress.TryParse(parts[0], out var address)) continue;
-            var port = parts.Length == 2 && int.TryParse(parts[1], out var p) ? p : 53;
-            endpoints.Add(new IPEndPoint(address, port));
-        }
-
-        return endpoints.Count > 0 ? endpoints : [new IPEndPoint(IPAddress.Parse("1.1.1.1"), 53)];
+        _upstreamHttp = null;
     }
 
     private static async Task<bool> WaitAsync(PeriodicTimer timer, CancellationToken ct)

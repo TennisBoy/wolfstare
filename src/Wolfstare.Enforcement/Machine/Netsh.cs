@@ -25,10 +25,23 @@ public static class Netsh
     public static string ShowInterfaceDnsArguments(string interfaceName, string family)
         => $"interface {family} show dnsservers name=\"{interfaceName}\"";
 
+    /// <summary>
+    /// Every remote address except the loopbacks (127.0.0.0/8 and ::1), as netsh ranges. DNS to
+    /// loopback is Windows' own DNS client talking to the sinkhole, and must never be blocked.
+    /// </summary>
+    public const string NonLoopbackAddresses =
+        "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255,"
+        + "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+
+    /// <summary>
+    /// A rule blocking the port for <b>every</b> program. There is deliberately no
+    /// <c>program=</c>: in netsh it means "this rule applies only to that program", not
+    /// "everyone but". The service itself resolves over HTTPS, which this doesn't touch.
+    /// </summary>
     public static string AddFirewallBlockRuleArguments(
-        string name, string direction, string protocol, string remotePort, string excludedProgram)
+        string name, string direction, string protocol, string remotePort)
         => $"advfirewall firewall add rule name=\"{name}\" dir={direction} action=block "
-           + $"protocol={protocol} remoteport={remotePort} program=\"{excludedProgram}\" enable=yes";
+           + $"protocol={protocol} remoteport={remotePort} remoteip={NonLoopbackAddresses} enable=yes";
 
     public static string DeleteFirewallRuleArguments(string name)
         => $"advfirewall firewall delete rule name=\"{name}\"";

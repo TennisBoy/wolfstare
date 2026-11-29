@@ -24,8 +24,12 @@ public sealed class EnforcementOptions
 
     public int RefreshSeconds { get; init; } = 2;
 
-    /// <summary>Fallback resolvers, used only if the machine's own could not be captured.</summary>
-    public IReadOnlyList<string> Upstreams { get; init; } = ["1.1.1.1", "8.8.8.8"];
+    /// <summary>
+    /// Where the sinkhole forwards permitted lookups. DNS-over-HTTPS by default, because the
+    /// takeover firewalls plain DNS for every program, the service included (see
+    /// <see cref="Wolfstare.Enforcement.Dns.DnsUpstreams.Defaults"/>).
+    /// </summary>
+    public IReadOnlyList<string> Upstreams { get; init; } = Wolfstare.Enforcement.Dns.DnsUpstreams.Defaults;
 
     /// <summary>
     /// Full path to the block stub. Must be a world-runnable location (e.g. Program Files) so a
