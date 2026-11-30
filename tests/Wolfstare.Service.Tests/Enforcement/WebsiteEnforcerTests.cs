@@ -362,6 +362,68 @@ public sealed class WebsiteEnforcerTests
         Assert.True(_system.IsApplied);
     }
 
+    [Fact]
+    public async Task WhileEngagedTheTakeoverIsReappliedSoAManualDnsChangeIsUndone()
+    {
+        // Setting DNS back to Automatic used to switch website blocking off until the next
+        // restart, because the takeover was applied once on the engage edge and never again.
+        // Re-applying puts it back (the mutator skips settings that already match, and keeps
+        // the original from the first touch, so restore is unaffected).
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true), new EnforcementHealth());
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(1, _system.ApplyCount);
+
+        _clock.Advance(TimeSpan.FromSeconds(5));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(1, _system.ApplyCount);   // not every tick: each re-apply runs netsh
+
+        _clock.Advance(TimeSpan.FromSeconds(5));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(2, _system.ApplyCount);
+    }
+
+    [Fact]
+    public async Task AFailedReapplyKeepsTheTakeoverAndTriesAgainLater()
+    {
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true), new EnforcementHealth());
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        _system.ThrowOnApply = true;
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);   // must not throw out of refresh
+
+        _system.ThrowOnApply = false;
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        Assert.False(_system.Restored);
+        Assert.Equal(3, _system.ApplyCount);
+    }
+
+    [Fact]
+    public async Task AReapplyThatBreaksDnsIsCaughtByTheNextCheck()
+    {
+        // Re-applying can now change things mid-session (say, take over a VPN adapter that
+        // just connected). The periodic check still guards against that stranding the machine.
+        var manager = NewManager();
+        await GivenActiveDomainSession(manager);
+        var enforcer = GuardedEnforcer(manager, new ScriptedCheck(true, true, false, false), new EnforcementHealth());
+        await enforcer.RefreshOnceAsync(CancellationToken.None);
+
+        for (var i = 0; i < 6; i++)
+        {
+            _clock.Advance(TimeSpan.FromSeconds(10));
+            await enforcer.RefreshOnceAsync(CancellationToken.None);
+        }
+
+        Assert.True(_system.Restored);
+        Assert.False(_system.IsApplied);
+    }
+
     /// <summary>Returns the scripted results in order, then repeats the last one.</summary>
     private sealed class ScriptedCheck(params bool[] results)
     {

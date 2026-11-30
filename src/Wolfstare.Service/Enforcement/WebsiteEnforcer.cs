@@ -21,9 +21,15 @@ namespace Wolfstare.Service.Enforcement;
 /// block bite.
 ///
 /// The refresh is idempotent and cheap, so it runs on a short timer as well as being callable
-/// directly (which is what the tests use for determinism). System settings are applied once
-/// when website enforcement first engages and restored once when it disengages, not on every
-/// tick.
+/// directly (which is what the tests use for determinism). System settings are applied when
+/// website enforcement engages, re-applied every <see cref="ReapplyInterval"/> while it stays
+/// engaged, and restored when it disengages.
+///
+/// The re-apply is what makes the takeover stick. Applied only on the engage edge, setting DNS
+/// back to Automatic switched website blocking off until the next restart, and an adapter that
+/// connected mid-session (a cable, a VPN) was never taken over. Re-applying is cheap and safe:
+/// the mutator skips a setting that already matches and keeps the original from the first touch,
+/// so restore still puts back what was there before Wolfstare.
 ///
 /// A takeover only engages, and only stays engaged, while the sinkhole can actually resolve
 /// (<see cref="TakeoverGuard"/>). Without that check a broken resolver turns a website block
@@ -59,6 +65,11 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
     private BlockProxy? _proxy;
     private HttpClient? _upstreamHttp;
     private bool _websiteEngaged;
+    private long _nextReapplyMs;
+
+    /// <summary>How often an engaged takeover is re-applied. Each pass shells out to netsh to
+    /// read every setting, so not on every two-second tick.</summary>
+    public static readonly TimeSpan ReapplyInterval = TimeSpan.FromSeconds(10);
     private bool _stopDenied;
 
     /// <summary>
@@ -207,6 +218,7 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         }
         else if (shouldEngageWebsite)
         {
+            await ReapplyIfDueAsync(rules, ct);
             await CheckEngagedWebsiteAsync(ct);
         }
         else if (_websiteEngaged)
@@ -287,11 +299,34 @@ public sealed class WebsiteEnforcer : BackgroundService, IEnforcementRefresh
         if (await _dnsWorks(true, ct))
         {
             _guard.Engaged(_clock.MonotonicMs);
+            _nextReapplyMs = _clock.MonotonicMs + (long)ReapplyInterval.TotalMilliseconds;
             return;
         }
 
         _guard.EngageFailed(_clock.MonotonicMs);
         await ReleaseBrokenTakeoverAsync("right after taking over DNS", ct);
+    }
+
+    /// <summary>
+    /// Re-applies an engaged takeover, undoing anything that changed it since: DNS set back by
+    /// hand, a deleted firewall rule, an adapter that connected after the takeover. A failure is
+    /// logged and retried next time rather than releasing the takeover — whether DNS still works
+    /// is the periodic check's call, which runs right after.
+    /// </summary>
+    private async Task ReapplyIfDueAsync(RuleSet rules, CancellationToken ct)
+    {
+        var now = _clock.MonotonicMs;
+        if (now < _nextReapplyMs) return;
+        _nextReapplyMs = now + (long)ReapplyInterval.TotalMilliseconds;
+
+        try
+        {
+            await _system.ApplyAsync(rules, Listeners, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "Re-applying the website takeover failed; will retry.");
+        }
     }
 
     /// <summary>While engaged, re-checks resolution on the guard's interval.</summary>

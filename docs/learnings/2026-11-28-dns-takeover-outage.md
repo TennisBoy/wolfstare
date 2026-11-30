@@ -44,6 +44,11 @@ Two independent bugs, either of which alone would have caused an outage:
   asked "can the sinkhole reach 1.1.1.1?". That misses a takeover that applied only partly, or a
   VPN adapter whose DNS the firewall now blocks. After a takeover, the check also resolves a
   random name through Windows' resolver.
+- **Apply once, and anything can undo it.** The website takeover was applied only on the engage
+  edge. So the user's emergency fix (DNS back to Automatic) switched website blocking off until
+  the next restart, and so would anyone who wanted it off. It now re-applies every 10 seconds,
+  as app enforcement already did. The guard replaces the manual escape hatch: if a re-applied
+  takeover breaks DNS, it backs out by itself within about a minute.
 - **Make backoff escalate only on harm.** Refusing to engage while offline harms nothing.
   Escalating there would turn "unplug for an hour" into half an hour unblocked afterwards.
 - **Windows Firewall has no "everyone except".** A block rule beats any allow rule. If one

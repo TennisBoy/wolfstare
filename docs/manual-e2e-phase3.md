@@ -46,6 +46,10 @@ on a machine you cannot afford to have its DNS briefly disrupted.
 - [ ] In a browser, a blocked site shows the block page (HTTP) or a connection error (HTTPS); an allowed site loads.
 - [ ] `ProxyServer` under Internet Settings points at the proxy port; an already-open browser picks it up.
 
+- [ ] **Self-repair:** with the session still active, set the adapter's DNS back to
+      Automatic in Settings. Within about 10 seconds `show dnsservers` reads `127.0.0.1`
+      again. Delete `Wolfstare-DNS-Egress-UDP` with netsh; it is back within about 10 seconds.
+
 ## 3. Restore
 
 - [ ] Stop the session (unlocked) or let a short timed lock expire.

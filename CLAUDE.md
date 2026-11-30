@@ -16,7 +16,7 @@ mechanisms. Phase plans live in `docs/superpowers/plans/`.
 
 ```bash
 dotnet build                                   # build the solution
-dotnet test                                    # full suite (428 tests)
+dotnet test                                    # full suite (431 tests)
 cd web && npm run build                        # build the UI into the service's wwwroot
 dotnet test --filter StopPolicyTests           # one test class
 dotnet test --filter "FullyQualifiedName~Time" # one namespace
@@ -146,7 +146,9 @@ own redirects by their Debugger value pointing at the stub (`RedirectedTo`), not
 flag, so orphans self-clear within a refresh interval across restarts and crashes. Edge-triggering
 this — the old model — is what stranded an app as blocked with no session to unlock; don't
 reintroduce it. `WebsiteEnforcer.RefreshOnceAsync` therefore calls `_app.ApplyAsync` on every
-tick unconditionally, while the website half stays edge-triggered via `_websiteEngaged`.
+tick unconditionally. The website half engages on an edge (it has the takeover guard's checks
+to pass first) but then re-applies every `WebsiteEnforcer.ReapplyInterval` while engaged, so
+setting DNS back by hand or connecting a new adapter can't quietly switch website blocking off.
 
 ### A website takeover must never strand the network
 
